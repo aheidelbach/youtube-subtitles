@@ -1,0 +1,11 @@
+/*
+ * Ads get their captions from YouTube's "captions on" preference, which this
+ * extension leaves switched on after a video with human-made subtitles. Hide
+ * captions while an ad is on screen unless content.js has confirmed that the
+ * ad is showing a human-made track in a wanted language.
+ *
+ * Scoped to .ad-showing so it can never hide captions on a normal video.
+ */
+.html5-video-player.ad-showing:not([data-manual-subtitles-ad-ok]) .ytp-caption-window-container {
+  display: none !important;
+}

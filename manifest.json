@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Manual Subtitles for YouTube",
+  "version": "1.0.0",
+  "description": "Always turns on human-made English subtitles when a video has them, and keeps auto-generated subtitles off.",
+  "minimum_chrome_version": "111",
+  "content_scripts": [
+    {
+      "matches": [
+        "*://www.youtube.com/*",
+        "*://m.youtube.com/*",
+        "*://www.youtube-nocookie.com/*"
+      ],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    }
+  ]
+}
