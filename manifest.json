@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Manual Subtitles for YouTube",
-  "version": "1.0.0",
-  "description": "Always turns on human-made English subtitles when a video has them, and keeps auto-generated subtitles off.",
+  "version": "1.1.0",
+  "description": "Always turns on human-made English subtitles when a video has them, keeps auto-generated subtitles off, and always plays the original audio instead of a dub.",
   "minimum_chrome_version": "111",
   "content_scripts": [
     {

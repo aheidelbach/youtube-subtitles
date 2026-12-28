@@ -116,6 +116,147 @@
   }
 
   // ---------------------------------------------------------------------
+  // Audio track selection
+  // ---------------------------------------------------------------------
+
+  /**
+   * Decodes a format's `xtags`: base64url protobuf holding repeated
+   * { 1: key, 2: value } string pairs, e.g. acont=original, lang=en-US.
+   * Returns a Map, empty when the field is missing or malformed.
+   */
+  function parseXtags(xtags) {
+    const tags = new Map();
+    if (typeof xtags !== 'string' || !xtags) return tags;
+    let bytes;
+    try {
+      const b64 = decodeURIComponent(xtags).replace(/-/g, '+').replace(/_/g, '/');
+      bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    } catch {
+      return tags;
+    }
+
+    const readVarint = (buf, pos) => {
+      let value = 0;
+      let shift = 0;
+      while (pos < buf.length && shift < 35) {
+        const b = buf[pos++];
+        value |= (b & 0x7f) << shift;
+        if (!(b & 0x80)) return [value >>> 0, pos];
+        shift += 7;
+      }
+      return [-1, pos];
+    };
+
+    /** Length-delimited fields of one message, as [fieldNumber, bytes]. */
+    const fields = (buf) => {
+      const out = [];
+      let pos = 0;
+      while (pos < buf.length) {
+        const [key, p1] = readVarint(buf, pos);
+        if (key < 0 || (key & 7) !== 2) break;
+        const [len, p2] = readVarint(buf, p1);
+        if (len < 0 || p2 + len > buf.length) break;
+        out.push([key >>> 3, buf.subarray(p2, p2 + len)]);
+        pos = p2 + len;
+      }
+      return out;
+    };
+
+    const text = new TextDecoder();
+    for (const [field, entry] of fields(bytes)) {
+      if (field !== 1) continue;
+      let key = '';
+      let value = '';
+      for (const [f, data] of fields(entry)) {
+        if (f === 1) key = text.decode(data);
+        else if (f === 2) value = text.decode(data);
+      }
+      if (key) tags.set(key, value);
+    }
+    return tags;
+  }
+
+  /**
+   * The id (e.g. "en-US.4") of the video's original audio track, or null when
+   * the video has a single track or the original cannot be told apart.
+   *
+   * YouTube marks every audio format with `acont` in its xtags: "original",
+   * "dubbed" (uploaded by the creator), "dubbed-auto" (AI), "descriptive" or
+   * "secondary". That marker does not depend on the viewer's UI language,
+   * unlike the track's display name, so it is the primary signal.
+   */
+  function originalAudioId(player, videoId) {
+    if (typeof player.getPlayerResponse !== 'function') return null;
+    const response = attempt(() => player.getPlayerResponse());
+    if (!response || response.videoDetails?.videoId !== videoId) return null;
+    const formats = [
+      ...(response.streamingData?.adaptiveFormats ?? []),
+      ...(response.streamingData?.formats ?? []),
+    ];
+
+    const byId = new Map(); // track id -> { acont, displayName, isAutoDubbed }
+    for (const format of formats) {
+      const track = format.audioTrack;
+      if (!track?.id || byId.has(track.id)) continue;
+      byId.set(track.id, {
+        acont: parseXtags(format.xtags).get('acont') ?? '',
+        displayName: String(track.displayName ?? ''),
+        isAutoDubbed: !!track.isAutoDubbed,
+      });
+    }
+    if (byId.size < 2) return null;
+
+    const marked = [...byId].filter(([, t]) => t.acont === 'original');
+    if (marked.length === 1) return marked[0][0];
+    if (marked.length > 1) return null;
+
+    // No xtags: fall back to the display name, which says "original" in
+    // English, Swedish and most other UI languages.
+    const named = [...byId].filter(([, t]) => !t.isAutoDubbed && /original/i.test(t.displayName));
+    return named.length === 1 ? named[0][0] : null;
+  }
+
+  /**
+   * The id of a track object from the player's audio track API. The id lives
+   * on a nested descriptor whose property name changes between player builds.
+   */
+  function audioTrackId(track) {
+    if (!track || typeof track !== 'object') return null;
+    if (typeof track.id === 'string' && 'name' in track) return track.id;
+    for (const key of Object.getOwnPropertyNames(track)) {
+      const value = attempt(() => track[key]);
+      if (value && typeof value === 'object' && typeof value.id === 'string' && typeof value.name === 'string') {
+        return value.id;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Moves the player to the original audio track. Returns true when there is
+   * nothing to do, false when a switch was just requested.
+   */
+  function enforceAudio(player, videoId, state) {
+    if (typeof player.getAvailableAudioTracks !== 'function' || typeof player.setAudioTrack !== 'function') {
+      return true;
+    }
+    const originalId = originalAudioId(player, videoId);
+    if (!originalId) return true;
+
+    const activeId = audioTrackId(attempt(() => player.getAudioTrack()));
+    if (activeId === originalId) return true;
+
+    const tracks = attempt(() => player.getAvailableAudioTracks()) ?? [];
+    const target = tracks.find((t) => audioTrackId(t) === originalId);
+    if (!target) return true;
+
+    log('switching audio to original', originalId, 'was:', activeId);
+    state.audioCorrections++;
+    attempt(() => player.setAudioTrack(target));
+    return false;
+  }
+
+  // ---------------------------------------------------------------------
   // Player access
   // ---------------------------------------------------------------------
 
@@ -176,13 +317,25 @@
   // Per-player state and scheduling
   // ---------------------------------------------------------------------
 
-  /** player element -> { videoId, settled, corrections, timers, quickTimer, hooked } */
+  /**
+   * player element -> { videoId, settled, corrections, audioSettled,
+   *                     audioCorrections, timers, quickTimer, hooked }
+   */
   const states = new WeakMap();
 
   function stateOf(player) {
     let state = states.get(player);
     if (!state) {
-      state = { videoId: null, settled: false, corrections: 0, timers: [], quickTimer: 0, hooked: false };
+      state = {
+        videoId: null,
+        settled: false,
+        corrections: 0,
+        audioSettled: false,
+        audioCorrections: 0,
+        timers: [],
+        quickTimer: 0,
+        hooked: false,
+      };
       states.set(player, state);
     }
     return state;
@@ -198,12 +351,34 @@
       state.videoId = videoId;
       state.settled = false;
       state.corrections = 0;
+      state.audioSettled = false;
+      state.audioCorrections = 0;
     }
 
     if (player.classList.contains('ad-showing')) {
       markAd(player);
       return;
     }
+
+    checkAudio(player, videoId, state, isLastOfBurst);
+    checkCaptions(player, videoId, state, isLastOfBurst);
+  }
+
+  function checkAudio(player, videoId, state, isLastOfBurst) {
+    if (state.audioSettled) return;
+    if (state.audioCorrections >= MAX_CORRECTIONS) {
+      log('giving up on audio for', videoId);
+      state.audioSettled = true;
+      return;
+    }
+    const inPlace = enforceAudio(player, videoId, state);
+    if (inPlace && isLastOfBurst && hasStartedPlaying(player)) {
+      log('audio settled', videoId);
+      state.audioSettled = true;
+    }
+  }
+
+  function checkCaptions(player, videoId, state, isLastOfBurst) {
     if (state.settled) return;
 
     if (state.corrections >= MAX_CORRECTIONS) {
